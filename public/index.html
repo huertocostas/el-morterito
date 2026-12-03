@@ -304,8 +304,11 @@
     <p class="muted" id="contarFecha" style="margin:0"></p>
     <div class="stat"><span class="muted">Tiene que haber en efectivo</span><b id="contarEsperado"></b></div>
     <label>¿Cuánto efectivo contaste?<input type="number" name="contado" min="0" step="any" inputmode="decimal" required></label>
-    <label id="contarPinWrap" hidden>Tu PIN (queda registrado a tu nombre)<input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"></label>
     <p id="contarDif" style="margin:0;font-weight:600"></p>
+    <div class="stat"><span class="muted">Tiene que haber en transferencias</span><b id="contarEsperadoT"></b></div>
+    <label>¿Cuánto hay en transferencias? <span class="muted">(opcional)</span><input type="number" name="contado_transf" min="0" step="any" inputmode="decimal"></label>
+    <p id="contarDifT" style="margin:0;font-weight:600"></p>
+    <label id="contarPinWrap" hidden>Tu PIN (queda registrado a tu nombre)<input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"></label>
     <button class="primary big">Cerrar caja</button>
     <button type="button" class="link" id="contarCancelar" style="color:var(--muted)">Cancelar</button>
     <div class="msg" id="msgContar" style="margin:0"></div>
@@ -331,6 +334,7 @@
     <p class="muted" id="aperturaFecha" style="margin:0"></p>
     <label>¿Con cuánto efectivo empezás?<input type="number" name="monto" min="0" step="any" inputmode="decimal" required></label>
     <p class="muted" id="aperturaAyuda" style="margin:0">Es el efectivo con el que arranca este día: no se suma lo de días anteriores.</p>
+    <label>¿Cuánto hay en transferencias? <span class="muted">(opcional)</span><input type="number" name="transferencia" min="0" step="any" inputmode="decimal"></label>
     <label id="aperturaPinWrap" hidden>Tu PIN (queda registrado a tu nombre)<input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"></label>
     <button class="primary big">Abrir caja</button>
     <button type="button" class="link" id="aperturaCancelar" hidden style="color:var(--muted)">Cancelar</button>
@@ -948,13 +952,17 @@ async function verMovimientos() {
       <td class="n">${venta ? money(c * m.precio_unitario) : ''}</td>
       <td class="n"><button class="link" data-id="${m.id}">Borrar</button></td></tr>`;
   };
+  const difTexto = d => d === 0 ? 'justo' : d > 0 ? `sobraron ${money(d)}` : `faltaron ${money(-d)}`;
   // quién abrió y quién cerró la caja (se corrigen desde Informes, no se borran acá)
-  const filaApertura = a => `<tr class="caja"><td>${conHora(a.fecha, a.creado)}</td><td>Apertura de caja${por(a.usuario)}</td><td>Efectivo inicial</td>
+  const filaApertura = a => `<tr class="caja"><td>${conHora(a.fecha, a.creado)}</td><td>Apertura de caja${por(a.usuario)}</td><td>Efectivo inicial${
+      a.transferencia == null ? '' : ` <span class="muted">· transferencias ${money(a.transferencia)}</span>`}</td>
       <td></td><td></td><td class="n">${money(a.monto)}</td><td></td></tr>`;
   const filaCierre = c => {
     const dif = Math.round((c.contado - c.esperado) * 100) / 100;
     return `<tr class="caja"><td>${conHora(c.fecha, c.creado)}</td><td>Cierre de caja${por(c.usuario)}</td>
-      <td>Contado <span class="${dif < 0 ? 'bad' : 'muted'}">(${dif === 0 ? 'justo' : dif > 0 ? `sobraron ${money(dif)}` : `faltaron ${money(-dif)}`})</span></td>
+      <td>Contado <span class="${dif < 0 ? 'bad' : 'muted'}">(${difTexto(dif)})</span>${c.contado_transf == null ? '' : (() => {
+        const dt = Math.round((c.contado_transf - c.esperado_transf) * 100) / 100;
+        return ` <span class="muted">· transferencias ${money(c.contado_transf)}</span> <span class="${dt < 0 ? 'bad' : 'muted'}">(${difTexto(dt)})</span>`; })()}</td>
       <td></td><td></td><td class="n">${money(c.contado)}</td><td></td></tr>`;
   };
   // de lo más nuevo a lo más viejo, por día y por hora. Lo viejo sin hora: cierre arriba y apertura abajo
@@ -1039,9 +1047,10 @@ document.querySelectorAll('#iPeriodo button').forEach(b => b.onclick = () => {
 $('#iFecha').onchange = () => verInforme().catch(avisar);
 $('#iCaja').onclick = e => {
   const b = e.target.closest('[data-apertura]');
-  if (b) abrirApertura(b.dataset.apertura, b.dataset.monto === '' ? null : Number(b.dataset.monto), true);
+  const n = v => v === '' ? null : Number(v);
+  if (b) abrirApertura(b.dataset.apertura, n(b.dataset.monto), true, n(b.dataset.transf));
   const c = e.target.closest('[data-contar]');
-  if (c) abrirContar(c.dataset.contar, Number(c.dataset.esperado), c.dataset.contado === '' ? null : Number(c.dataset.contado));
+  if (c) abrirContar(c.dataset.contar, Number(c.dataset.esperado), n(c.dataset.contado), Number(c.dataset.esperadot), n(c.dataset.contadot));
 };
 
 // ---------- apertura de caja ----------
@@ -1069,7 +1078,7 @@ const local = {
 };
 // las notificaciones del sistema necesitan permiso, y el navegador solo deja pedirlo al tocar un botón
 const pedirPermisoAvisos = () => { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); };
-function abrirApertura(fecha, monto = null, opcional = false) {
+function abrirApertura(fecha, monto = null, opcional = false, transf = null) {
   const [y, m, d] = fecha.split('-').map(Number);
   Object.assign(dlgApertura.dataset, { fecha, opcional: opcional ? '1' : '', listo: '' });
   $('#aperturaTitulo').textContent = monto == null ? 'Abrir caja' : 'Corregir apertura';
@@ -1077,6 +1086,7 @@ function abrirApertura(fecha, monto = null, opcional = false) {
   $('#aperturaCancelar').hidden = !opcional;
   $('#aperturaOmitir').hidden = opcional; // al entrar se puede omitir; al corregir desde Informes, se cancela
   $('#formApertura').monto.value = monto ?? '';
+  $('#formApertura').transferencia.value = transf ?? '';
   pedirPinEn('#aperturaPinWrap');
   referenciaAyer(fecha);
   flash($('#msgApertura'), '');
@@ -1096,7 +1106,7 @@ $('#formApertura').onsubmit = async e => {
   e.preventDefault();
   pedirPermisoAvisos();
   try {
-    await api('POST', '/api/apertura', { fecha: dlgApertura.dataset.fecha, monto: e.target.monto.value, pin: e.target.pin.value });
+    await api('POST', '/api/apertura', { fecha: dlgApertura.dataset.fecha, monto: e.target.monto.value, transferencia: e.target.transferencia.value, pin: e.target.pin.value });
     dlgApertura.dataset.listo = '1'; dlgApertura.close();
     toast(`Caja abierta con ${money(e.target.monto.value)} a las ${horaDe(new Date().toISOString())}.`);
     if ($('#informes').classList.contains('on')) verInforme().catch(avisar);
@@ -1137,7 +1147,8 @@ async function revisarCierre() {
   if (d.cierre) return local.set('avisoCierre', hoy()); // ya la cerraron hoy (quizás en otro dispositivo)
   dlgCierre.dataset.esperado = efectivo;
   $('#cierreEfectivo').textContent = money(efectivo);
-  $('#cierreTransf').textContent = money(cobrado('transferencia') - pagado('transferencia'));
+  dlgCierre.dataset.esperadot = (d.apertura_transf || 0) + cobrado('transferencia') - pagado('transferencia');
+  $('#cierreTransf').textContent = money(Number(dlgCierre.dataset.esperadot));
   dlgCierre.returnValue = '';
   dlgCierre.showModal();
   // si están en otra pestaña o programa, además una notificación del sistema (si dieron permiso)
@@ -1151,14 +1162,16 @@ dlgCierre.onclose = () => {
   periodo = 'dia'; $('#iFecha').value = hoy();
   document.querySelectorAll('#iPeriodo button').forEach(x => x.classList.toggle('on', x.dataset.p === 'dia'));
   document.querySelector('nav [data-tab=informes]').click();
-  abrirContar(hoy(), Number(dlgCierre.dataset.esperado)); // el aviso queda resuelto cuando se guarda el conteo
+  abrirContar(hoy(), Number(dlgCierre.dataset.esperado), null, Number(dlgCierre.dataset.esperadot)); // el aviso queda resuelto cuando se guarda el conteo
 };
 
 // ---------- cerrar caja: contar el efectivo ----------
 const dlgContar = $('#dlgContar');
-function abrirContar(fecha, esperado, contado = null) {
+function abrirContar(fecha, esperado, contado = null, esperadoT = 0, contadoT = null) {
   const [y, m, d] = fecha.split('-').map(Number);
-  Object.assign(dlgContar.dataset, { fecha, esperado });
+  Object.assign(dlgContar.dataset, { fecha, esperado, esperadot: esperadoT });
+  $('#contarEsperadoT').textContent = money(esperadoT);
+  $('#formContar').contado_transf.value = contadoT ?? '';
   $('#contarFecha').textContent = new Date(y, m - 1, d).toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
   $('#contarEsperado').textContent = money(esperado);
   $('#formContar').contado.value = contado ?? '';
@@ -1168,22 +1181,26 @@ function abrirContar(fecha, esperado, contado = null) {
 }
 // muestra al instante si sobra o falta plata con lo que se va escribiendo
 function difContar() {
-  const v = $('#formContar').contado.value, el = $('#contarDif');
-  if (v === '') { el.textContent = ''; return; }
-  const dif = Math.round((Number(v) - Number(dlgContar.dataset.esperado)) * 100) / 100;
-  el.textContent = dif === 0 ? 'Justo: la caja cierra perfecta.' : dif > 0 ? `Sobran ${money(dif)}` : `Faltan ${money(-dif)}`;
-  el.className = dif < 0 ? 'bad' : '';
+  for (const [campo, esp, sel] of [['contado', 'esperado', '#contarDif'], ['contado_transf', 'esperadot', '#contarDifT']]) {
+    const v = $('#formContar')[campo].value, el = $(sel);
+    if (v === '') { el.textContent = ''; continue; }
+    const dif = Math.round((Number(v) - Number(dlgContar.dataset[esp])) * 100) / 100;
+    el.textContent = dif === 0 ? 'Justo: cierra perfecto.' : dif > 0 ? `Sobran ${money(dif)}` : `Faltan ${money(-dif)}`;
+    el.className = dif < 0 ? 'bad' : '';
+  }
 }
-$('#formContar').contado.oninput = difContar;
+$('#formContar').contado.oninput = $('#formContar').contado_transf.oninput = difContar;
 $('#contarCancelar').onclick = () => dlgContar.close();
 $('#formContar').onsubmit = async e => {
   e.preventDefault();
   try {
-    const r = await api('POST', '/api/cierre', { fecha: dlgContar.dataset.fecha, contado: e.target.contado.value, pin: e.target.pin.value });
+    const r = await api('POST', '/api/cierre', { fecha: dlgContar.dataset.fecha, contado: e.target.contado.value, contado_transf: e.target.contado_transf.value, pin: e.target.pin.value });
     if (dlgContar.dataset.fecha === hoy()) local.set('avisoCierre', hoy());
     dlgContar.close();
     const a = ` a las ${horaDe(new Date().toISOString())}`;
-    toast(r.diferencia === 0 ? `Caja cerrada${a}: cierra justo.` : `Caja cerrada${a}: ${r.diferencia > 0 ? 'sobran' : 'faltan'} ${money(Math.abs(r.diferencia))}.`, r.diferencia < 0);
+    const dif = (n, que) => n === 0 ? `${que} justo` : `${que}: ${n > 0 ? 'sobran' : 'faltan'} ${money(Math.abs(n))}`;
+    toast(`Caja cerrada${a}. ${dif(r.diferencia, 'Efectivo')}${r.diferencia_transf == null ? '' : `; ${dif(r.diferencia_transf, 'transferencias')}`}.`,
+      r.diferencia < 0 || r.diferencia_transf < 0);
     if ($('#informes').classList.contains('on')) verInforme().catch(avisar);
   } catch (err) { flash($('#msgContar'), err.message, true); e.target.pin.value = ''; }
 };
@@ -1298,17 +1315,23 @@ async function verInforme() {
   // en el día: apertura + ventas − gastos = lo que tiene que haber en la caja
   const esperado = (d.apertura || 0) + cobrado('efectivo') - pagado('efectivo'), c = d.cierre;
   const difCierre = c && Math.round((c.contado - c.esperado) * 100) / 100;
+  const movTransf = `ventas ${money(cobrado('transferencia'))} − gastos ${money(pagado('transferencia'))}`;
+  const esperadoT = (d.apertura_transf || 0) + cobrado('transferencia') - pagado('transferencia');
+  const difT = c && c.contado_transf != null && Math.round((c.contado_transf - c.esperado_transf) * 100) / 100;
+  const textoCierreT = c && c.contado_transf != null && `<small class="${difT < 0 ? 'bad' : ''}">Al cerrar había ${money(c.contado_transf)} · ${
+    difT === 0 ? 'cerró justo' : difT > 0 ? `sobraron ${money(difT)}` : `faltaron ${money(-difT)}`}</small>`;
   const textoCierre = c && `<small class="${difCierre < 0 ? 'bad' : ''}">Cerrada${c.usuario ? ` por ${esc(c.usuario)}` : ''}${c.creado ? ` a las ${horaDe(c.creado)}` : ''}: contaron ${money(c.contado)} · ${
     difCierre === 0 ? 'cerró justo' : difCierre > 0 ? `sobraron ${money(difCierre)}` : `faltaron ${money(-difCierre)}`}${
     Math.abs(c.esperado - esperado) > 0.009 ? ' (hubo movimientos después del cierre)' : ''}</small>`;
   $('#iCaja').innerHTML = (periodo === 'dia'
     ? stat('Efectivo en caja', esperado,
         d.apertura == null ? `sin apertura cargada · ${movEfectivo}` : `apertura ${money(d.apertura)} + ${movEfectivo}`,
-        (textoCierre || '') + `<button class="link noprint" data-apertura="${r.desde}" data-monto="${d.apertura ?? ''}">${d.apertura == null ? 'Cargar apertura' : 'Corregir apertura'}</button>
-        <button class="link noprint" data-contar="${r.desde}" data-esperado="${esperado}" data-contado="${c?.contado ?? ''}">${c ? 'Corregir conteo' : 'Contar y cerrar caja'}</button>`)
+        (textoCierre || '') + `<button class="link noprint" data-apertura="${r.desde}" data-monto="${d.apertura ?? ''}" data-transf="${d.apertura_transf ?? ''}">${d.apertura == null ? 'Cargar apertura' : 'Corregir apertura'}</button>
+        <button class="link noprint" data-contar="${r.desde}" data-esperado="${esperado}" data-contado="${c?.contado ?? ''}" data-esperadot="${esperadoT}" data-contadot="${c?.contado_transf ?? ''}">${c ? 'Corregir conteo' : 'Contar y cerrar caja'}</button>`)
     : stat('Efectivo (entró − salió)', cobrado('efectivo') - pagado('efectivo'), movEfectivo))
-    + stat('Transferencias', cobrado('transferencia') - pagado('transferencia'),
-      `ventas ${money(cobrado('transferencia'))} − gastos ${money(pagado('transferencia'))}`)
+    + (periodo === 'dia'
+      ? stat('Transferencias', esperadoT, d.apertura_transf == null ? movTransf : `apertura ${money(d.apertura_transf)} + ${movTransf}`, textoCierreT || '')
+      : stat('Transferencias', cobrado('transferencia') - pagado('transferencia'), movTransf))
     + (cobrado('') ? stat('Ventas sin medio de pago', cobrado(''), 'cargadas antes de registrar el medio') : '');
   $('#iStats').innerHTML = [['Ventas totales', ventas], ['Minorista', v('minorista')], ['Mayorista', v('mayorista')],
     ['Ganancia de las ventas', ganancia], ['Gastos', gastos], ['Resultado (ventas − gastos)', ventas - gastos]]

@@ -134,12 +134,12 @@ try {
   assert.equal((await api('GET', '/api/informe?mes=2026-11')).status, 400);
 
   // apertura de caja: una por día, se puede corregir, admite 0, no negativos ni vacío
-  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data, { monto: null });
+  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data, { monto: null, transferencia: null });
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '' })).status, 400);
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: -5 })).status, 400);
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: 1000 })).status, 200);
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '2000' })).status, 200); // corrección
-  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data, { monto: 2000 });
+  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data, { monto: 2000, transferencia: null });
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-04', monto: 0 })).status, 200);
   assert.equal((await api('GET', '/api/informe?desde=2026-11-03&hasta=2026-11-03')).data.apertura, 2000);
   assert.equal((await api('GET', '/api/informe?desde=2026-11-04&hasta=2026-11-04')).data.apertura, 0);
@@ -224,6 +224,21 @@ try {
   assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-20', contado: 1500 })).data.esperado, 1500); // 1000 + 500
   assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-21', contado: 300 })).data.esperado, 300);   // solo la del 21
   assert.equal((await api('GET', '/api/informe?desde=2026-11-21&hasta=2026-11-21')).data.apertura, 300);
+
+  const plata = n => new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(n);
+  // transferencias en la caja (opcional): apertura 500 + venta 300 por transferencia − gasto 100 = 700
+  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-23', monto: 0, transferencia: -1 })).status, 400);
+  await api('POST', '/api/apertura', { fecha: '2026-11-23', monto: 0, transferencia: 500 });
+  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-23')).data, { monto: 0, transferencia: 500 });
+  await api('POST', '/api/movimientos', { tipo: 'minorista', medio_pago: 'transferencia', fecha: '2026-11-23', items: [{ producto_id: yerba, cantidad: 1, precio_unitario: 300 }] });
+  await api('POST', '/api/gastos', { fecha: '2026-11-23', categoria: 'Otros', monto: 100, medio_pago: 'transferencia' });
+  const cT = (await api('POST', '/api/cierre', { fecha: '2026-11-23', contado: 0, contado_transf: 650 })).data;
+  assert.deepEqual([cT.esperado, cT.esperado_transf, cT.diferencia_transf], [0, 700, -50]);
+  const iT = (await api('GET', '/api/informe?desde=2026-11-23&hasta=2026-11-23')).data;
+  assert.deepEqual([iT.apertura_transf, iT.cierre.contado_transf, iT.cierre.esperado_transf], [500, 650, 700]);
+  // sin transferencias el cierre sigue igual que antes
+  assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-23', contado: 0 })).data.diferencia_transf, undefined);
+  assert.ok((await api('GET', '/api/caja?desde=2026-11-23&hasta=2026-11-23')).data.borrados.some(b => b.detalle.includes(`transferencias ${plata(650)} → sin cargar`)));
 
   // granel por kg: minorista fracciona desde 100 g al precio por kg; mayorista desde 1 kg
   const { data: { id: granel } } = await api('POST', '/api/productos', { nombre: 'Mix energético', unidad: 'kg', costo: 9000, precio_minorista: 18000, precio_mayorista: 15000 });
@@ -321,7 +336,6 @@ try {
   const borr = (await api('GET', '/api/caja?desde=2026-11-08&hasta=2026-11-08')).data.borrados;
   assert.equal(borr.length, 2);
   assert.ok(borr.every(b => b.usuario === 'Ana' && reciente(b.creado) && b.fecha === '2026-11-08'));
-  const plata = n => new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(n);
   assert.ok(borr.some(b => b.detalle === `Gasto: Otros ${plata(3)}`)
     && borr.some(b => b.detalle === `Venta minorista: ${venta8.nombre} x 1 ${venta8.unidad} (${plata(venta8.precio_unitario)})`), JSON.stringify(borr));
   // sin identificarse (hay usuarios cargados) no se puede borrar
@@ -335,7 +349,7 @@ try {
   await api('POST', '/api/cierre', { fecha: '2026-11-08', contado: 40, pin: '4321' });
   const corr = (await api('GET', '/api/caja?desde=2026-11-08&hasta=2026-11-08')).data.borrados.filter(b => b.accion === 'Corrección');
   assert.equal(corr.length, 2, JSON.stringify(corr));
-  assert.ok(corr.some(b => b.detalle.startsWith(`Apertura de caja: ${plata(10)} → ${plata(25)} (la había cargado Ana)`)), JSON.stringify(corr));
+  assert.ok(corr.some(b => b.detalle.startsWith(`Apertura de caja: efectivo ${plata(10)} → ${plata(25)} (la había cargado Ana)`)), JSON.stringify(corr));
   assert.ok(corr.some(b => b.detalle.startsWith(`Cierre de caja: contado ${plata(10)} → ${plata(40)}`)) && corr.every(b => b.usuario === 'Ana'));
   // cambios de producto (precio, costo, unidad) quedan anotados; sin PIN no se pueden hacer
   const yerbaP = (await api('GET', '/api/productos')).data.find(p => p.id === yerba);

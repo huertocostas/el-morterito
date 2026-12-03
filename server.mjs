@@ -93,7 +93,10 @@ CREATE TABLE IF NOT EXISTS ajustes (clave TEXT PRIMARY KEY, valor TEXT NOT NULL)
     // el registro guarda también correcciones y cambios, no solo borrados
     "ALTER TABLE borrados ADD COLUMN accion TEXT NOT NULL DEFAULT 'Borrado'",
     // al cambiar el PIN o dar de baja, los turnos abiertos antes de este momento dejan de valer
-    'ALTER TABLE usuarios ADD COLUMN turno_desde INTEGER NOT NULL DEFAULT 0']) {
+    'ALTER TABLE usuarios ADD COLUMN turno_desde INTEGER NOT NULL DEFAULT 0',
+    // caja también en transferencias (opcional: null = no se cargó)
+    'ALTER TABLE aperturas ADD COLUMN transferencia REAL',
+    'ALTER TABLE cierres ADD COLUMN contado_transf REAL', 'ALTER TABLE cierres ADD COLUMN esperado_transf REAL']) {
     try { await db.execute(sql); } catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
   }
 }
@@ -237,6 +240,7 @@ const quienSiHay = req => quien(req).catch(e => { if (e instanceof SinUsuario) r
 
 // borrar deja rastro: qué era, de qué día, quién lo borró y cuándo
 const plata = n => new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS' }).format(n);
+const plataO = n => n == null ? 'sin cargar' : plata(n);
 const PLURAL = { unidad: 'unidades', paquete: 'paquetes', litro: 'litros' };
 const cuanto = (n, u) => u === 'kg' && Math.abs(n) < 1 ? `${Math.round(n * 1000)} g` // fracciones: "150 g" mejor que "0,15 kg"
   : `${new Intl.NumberFormat('es-AR', { maximumFractionDigits: 3 }).format(n)} ${Math.abs(n) === 1 ? u : PLURAL[u] ?? u}`;
@@ -246,14 +250,16 @@ const registroBorrado = (fecha, uid, detalle, accion = 'Borrado') =>
 // shortcut: Argentina es UTC-3 todo el año (sin horario de verano); si el negocio cambia de país, usar Intl con su zona
 const hoyArgentina = () => new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-// efectivo que tiene que haber en la caja un día: apertura + ventas en efectivo − gastos en efectivo
-async function efectivoEsperado(fecha) {
+// lo que tiene que haber un día, por medio de pago: apertura + ventas − gastos (en efectivo o en transferencias)
+async function esperadoDe(fecha, medio) {
   const r = await one(`SELECT
-      COALESCE((SELECT monto FROM aperturas WHERE fecha = :f), 0)
-    + COALESCE((SELECT SUM(-cantidad * precio_unitario) FROM movimientos WHERE fecha = :f AND tipo IN ('minorista','mayorista') AND medio_pago = 'efectivo'), 0)
-    - COALESCE((SELECT SUM(monto) FROM gastos WHERE fecha = :f AND medio_pago = 'efectivo'), 0) AS esperado`, { f: fecha });
+      COALESCE((SELECT ${medio === 'efectivo' ? 'monto' : 'transferencia'} FROM aperturas WHERE fecha = :f), 0)
+    + COALESCE((SELECT SUM(-cantidad * precio_unitario) FROM movimientos WHERE fecha = :f AND tipo IN ('minorista','mayorista') AND medio_pago = :m), 0)
+    - COALESCE((SELECT SUM(monto) FROM gastos WHERE fecha = :f AND medio_pago = :m), 0) AS esperado`, { f: fecha, m: medio });
   return Math.round(r.esperado * 100) / 100;
 }
+const opcional = (v, campo) => v === '' || v == null ? null : num(v, campo);
+const redondo = n => Math.round(n * 100) / 100;
 
 const routes = {
   'GET /api/sesion': (_, __, req) => ({ login: !!PASSWORD, ok: autenticado(req), usuario: usuarioCookie(req) }),
@@ -486,9 +492,9 @@ const routes = {
   'GET /api/caja': async (_, q) => {
     const r = [q.get('desde') || '0000-00-00', q.get('hasta') || '9999-99-99'];
     return {
-      aperturas: await all(`SELECT a.fecha, a.monto, a.creado, u.nombre AS usuario FROM aperturas a
+      aperturas: await all(`SELECT a.fecha, a.monto, a.transferencia, a.creado, u.nombre AS usuario FROM aperturas a
         LEFT JOIN usuarios u ON u.id = a.usuario_id WHERE a.fecha BETWEEN ? AND ? ORDER BY a.fecha DESC`, r),
-      cierres: await all(`SELECT c.fecha, c.contado, c.esperado, c.creado, u.nombre AS usuario FROM cierres c
+      cierres: await all(`SELECT c.fecha, c.contado, c.esperado, c.contado_transf, c.esperado_transf, c.creado, u.nombre AS usuario FROM cierres c
         LEFT JOIN usuarios u ON u.id = c.usuario_id WHERE c.fecha BETWEEN ? AND ? ORDER BY c.fecha DESC`, r),
       borrados: await all(`SELECT b.fecha, b.creado, b.detalle, b.accion, u.nombre AS usuario FROM borrados b
         LEFT JOIN usuarios u ON u.id = b.usuario_id WHERE b.fecha BETWEEN ? AND ? ORDER BY b.creado DESC`, r),
@@ -544,23 +550,26 @@ const routes = {
   'GET /api/apertura': async (_, q) => {
     const fecha = q.get('fecha') ?? '';
     check(fechaOk(fecha), 'Fecha inválida');
-    return { monto: (await one('SELECT monto FROM aperturas WHERE fecha = ?', [fecha]))?.monto ?? null };
+    const a = await one('SELECT monto, transferencia FROM aperturas WHERE fecha = ?', [fecha]);
+    return { monto: a?.monto ?? null, transferencia: a?.transferencia ?? null };
   },
 
   // se puede volver a mandar para corregir el monto del día
   'POST /api/apertura': async (b, _, req) => {
     check(fechaOk(b.fecha), 'Fecha inválida');
     check(b.monto !== '' && b.monto != null, 'Poné con cuánto efectivo empezás (puede ser 0)');
-    const monto = num(b.monto, 'Monto');
+    const monto = num(b.monto, 'Monto'), transf = opcional(b.transferencia, 'Transferencias');
     const uid = await confirmarConPin(b, req);
     // corregir pisa el valor: el anterior queda en el historial (cuánto era y quién lo había cargado)
-    const antes = await one(`SELECT a.monto, u.nombre AS usuario FROM aperturas a LEFT JOIN usuarios u ON u.id = a.usuario_id WHERE a.fecha = ?`, [b.fecha]);
+    const antes = await one(`SELECT a.monto, a.transferencia, u.nombre AS usuario FROM aperturas a LEFT JOIN usuarios u ON u.id = a.usuario_id WHERE a.fecha = ?`, [b.fecha]);
     await db.batch([
-      ...(antes && antes.monto !== monto ? [registroBorrado(b.fecha, uid,
-        `Apertura de caja: ${plata(antes.monto)} → ${plata(monto)}${antes.usuario ? ` (la había cargado ${antes.usuario})` : ''}`, 'Corrección')] : []),
-      { sql: `INSERT INTO aperturas (fecha, monto, usuario_id, creado) VALUES (?, ?, ?, ?)
-        ON CONFLICT(fecha) DO UPDATE SET monto = excluded.monto, usuario_id = excluded.usuario_id, creado = excluded.creado`,
-      args: [b.fecha, monto, uid, ahora()] },
+      ...(antes && (antes.monto !== monto || antes.transferencia !== transf) ? [registroBorrado(b.fecha, uid,
+        `Apertura de caja: efectivo ${plata(antes.monto)} → ${plata(monto)}`
+        + (antes.transferencia !== transf ? `, transferencias ${plataO(antes.transferencia)} → ${plataO(transf)}` : '')
+        + (antes.usuario ? ` (la había cargado ${antes.usuario})` : ''), 'Corrección')] : []),
+      { sql: `INSERT INTO aperturas (fecha, monto, transferencia, usuario_id, creado) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(fecha) DO UPDATE SET monto = excluded.monto, transferencia = excluded.transferencia, usuario_id = excluded.usuario_id, creado = excluded.creado`,
+      args: [b.fecha, monto, transf, uid, ahora()] },
     ], 'write');
     return { ok: true };
   },
@@ -569,19 +578,22 @@ const routes = {
   'POST /api/cierre': async (b, _, req) => {
     check(fechaOk(b.fecha), 'Fecha inválida');
     check(b.contado !== '' && b.contado != null, 'Poné cuánto efectivo contaste');
-    const contado = num(b.contado, 'Efectivo contado');
+    const contado = num(b.contado, 'Efectivo contado'), contadoT = opcional(b.contado_transf, 'Transferencias');
     const uid = await confirmarConPin(b, req);
-    const esperado = await efectivoEsperado(b.fecha);
-    const antes = await one(`SELECT c.contado, c.esperado, u.nombre AS usuario FROM cierres c LEFT JOIN usuarios u ON u.id = c.usuario_id WHERE c.fecha = ?`, [b.fecha]);
+    const esperado = await esperadoDe(b.fecha, 'efectivo'), esperadoT = await esperadoDe(b.fecha, 'transferencia');
+    const antes = await one(`SELECT c.contado, c.esperado, c.contado_transf, u.nombre AS usuario FROM cierres c LEFT JOIN usuarios u ON u.id = c.usuario_id WHERE c.fecha = ?`, [b.fecha]);
     await db.batch([
       // volver a cerrar pisa el cierre anterior: lo que se había contado queda en el historial
       ...(antes ? [registroBorrado(b.fecha, uid, `Cierre de caja: contado ${plata(antes.contado)} → ${plata(contado)}`
-        + ` (tenía que haber ${plata(antes.esperado)}${antes.usuario ? `; lo había cerrado ${antes.usuario}` : ''})`, 'Corrección')] : []),
-      { sql: `INSERT INTO cierres (fecha, contado, esperado, usuario_id, creado) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(fecha) DO UPDATE SET contado = excluded.contado, esperado = excluded.esperado, usuario_id = excluded.usuario_id, creado = excluded.creado`,
-      args: [b.fecha, contado, esperado, uid, ahora()] },
+        + (antes.contado_transf !== contadoT ? `, transferencias ${plataO(antes.contado_transf)} → ${plataO(contadoT)}` : '')
+        + ` (tenía que haber ${plata(antes.esperado)} en efectivo${antes.usuario ? `; lo había cerrado ${antes.usuario}` : ''})`, 'Corrección')] : []),
+      { sql: `INSERT INTO cierres (fecha, contado, esperado, contado_transf, esperado_transf, usuario_id, creado) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(fecha) DO UPDATE SET contado = excluded.contado, esperado = excluded.esperado, contado_transf = excluded.contado_transf,
+          esperado_transf = excluded.esperado_transf, usuario_id = excluded.usuario_id, creado = excluded.creado`,
+      args: [b.fecha, contado, esperado, contadoT, esperadoT, uid, ahora()] },
     ], 'write');
-    return { contado, esperado, diferencia: Math.round((contado - esperado) * 100) / 100 };
+    return { contado, esperado, diferencia: redondo(contado - esperado),
+      ...(contadoT == null ? {} : { contado_transf: contadoT, esperado_transf: esperadoT, diferencia_transf: redondo(contadoT - esperadoT) }) };
   },
 
   // informe de un período (día, semana o mes): ?desde=AAAA-MM-DD&hasta=AAAA-MM-DD
@@ -591,7 +603,8 @@ const routes = {
     return {
       // solo en el informe de un día: la caja se cuenta día por día
       apertura: rango[0] === rango[1] ? (await one('SELECT monto FROM aperturas WHERE fecha = ?', [rango[0]]))?.monto ?? null : null,
-      cierre: rango[0] === rango[1] ? (await one(`SELECT c.contado, c.esperado, c.creado, u.nombre AS usuario FROM cierres c
+      apertura_transf: rango[0] === rango[1] ? (await one('SELECT transferencia FROM aperturas WHERE fecha = ?', [rango[0]]))?.transferencia ?? null : null,
+      cierre: rango[0] === rango[1] ? (await one(`SELECT c.contado, c.esperado, c.contado_transf, c.esperado_transf, c.creado, u.nombre AS usuario FROM cierres c
         LEFT JOIN usuarios u ON u.id = c.usuario_id WHERE c.fecha = ?`, [rango[0]])) ?? null : null,
       // cuánto vendió cada persona (null = ventas de antes de haber usuarios)
       por_usuario: await all(`SELECT u.nombre AS usuario, COUNT(DISTINCT m.id) AS lineas, SUM(-m.cantidad * m.precio_unitario) AS total
