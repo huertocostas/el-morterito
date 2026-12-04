@@ -309,6 +309,7 @@
     <label>¿Cuánto hay en transferencias? <span class="muted">(opcional)</span><input type="number" name="contado_transf" min="0" step="any" inputmode="decimal"></label>
     <p id="contarDifT" style="margin:0;font-weight:600"></p>
     <label id="contarPinWrap" hidden>Tu PIN (queda registrado a tu nombre)<input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"></label>
+    <label id="contarAdminWrap" hidden>Contraseña de administrador (solo para corregir)<input type="password" name="clave_admin" autocomplete="off"></label>
     <button class="primary big">Cerrar caja</button>
     <button type="button" class="link" id="contarCancelar" style="color:var(--muted)">Cancelar</button>
     <div class="msg" id="msgContar" style="margin:0"></div>
@@ -336,6 +337,7 @@
     <p class="muted" id="aperturaAyuda" style="margin:0">Es el efectivo con el que arranca este día: no se suma lo de días anteriores.</p>
     <label>¿Cuánto hay en transferencias? <span class="muted">(opcional)</span><input type="number" name="transferencia" min="0" step="any" inputmode="decimal"></label>
     <label id="aperturaPinWrap" hidden>Tu PIN (queda registrado a tu nombre)<input type="password" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"></label>
+    <label id="aperturaAdminWrap" hidden>Contraseña de administrador (solo para corregir)<input type="password" name="clave_admin" autocomplete="off"></label>
     <button class="primary big">Abrir caja</button>
     <button type="button" class="link" id="aperturaCancelar" hidden style="color:var(--muted)">Cancelar</button>
     <button type="button" class="link" id="aperturaOmitir" hidden style="color:var(--muted)">Omitir por hoy</button>
@@ -1061,6 +1063,12 @@ function pedirPinEn(sel) {
   const wrap = $(sel), input = wrap.querySelector('input');
   wrap.hidden = !hayUsuarios(); input.required = hayUsuarios(); input.value = '';
 }
+// corregir una apertura o un cierre ya cargados: en vez del PIN, la contraseña de administrador
+function pedirClaveEn(pinSel, adminSel, corrige) {
+  const admin = $(adminSel), input = admin.querySelector('input');
+  admin.hidden = !corrige; input.required = corrige; input.value = '';
+  if (corrige) { $(pinSel).hidden = true; $(pinSel).querySelector('input').required = false; } else pedirPinEn(pinSel);
+}
 // referencia (no se suma): con cuánto cerró la caja el día anterior
 async function referenciaAyer(fecha) {
   const [y, m, d] = fecha.split('-').map(Number), ayer = iso(new Date(y, m - 1, d - 1));
@@ -1081,13 +1089,13 @@ const pedirPermisoAvisos = () => { if ('Notification' in window && Notification.
 function abrirApertura(fecha, monto = null, opcional = false, transf = null) {
   const [y, m, d] = fecha.split('-').map(Number);
   Object.assign(dlgApertura.dataset, { fecha, opcional: opcional ? '1' : '', listo: '' });
-  $('#aperturaTitulo').textContent = monto == null ? 'Abrir caja' : 'Corregir apertura';
+  $('#aperturaTitulo').textContent = monto == null ? 'Abrir caja' : 'Corregir apertura (administrador)';
   $('#aperturaFecha').textContent = new Date(y, m - 1, d).toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
   $('#aperturaCancelar').hidden = !opcional;
   $('#aperturaOmitir').hidden = opcional; // al entrar se puede omitir; al corregir desde Informes, se cancela
   $('#formApertura').monto.value = monto ?? '';
   $('#formApertura').transferencia.value = transf ?? '';
-  pedirPinEn('#aperturaPinWrap');
+  pedirClaveEn('#aperturaPinWrap', '#aperturaAdminWrap', monto != null);
   referenciaAyer(fecha);
   flash($('#msgApertura'), '');
   dlgApertura.showModal();
@@ -1106,11 +1114,11 @@ $('#formApertura').onsubmit = async e => {
   e.preventDefault();
   pedirPermisoAvisos();
   try {
-    await api('POST', '/api/apertura', { fecha: dlgApertura.dataset.fecha, monto: e.target.monto.value, transferencia: e.target.transferencia.value, pin: e.target.pin.value });
+    await api('POST', '/api/apertura', { fecha: dlgApertura.dataset.fecha, monto: e.target.monto.value, transferencia: e.target.transferencia.value, pin: e.target.pin.value, clave_admin: e.target.clave_admin.value });
     dlgApertura.dataset.listo = '1'; dlgApertura.close();
     toast(`Caja abierta con ${money(e.target.monto.value)} a las ${horaDe(new Date().toISOString())}.`);
     if ($('#informes').classList.contains('on')) verInforme().catch(avisar);
-  } catch (err) { flash($('#msgApertura'), err.message, true); e.target.pin.value = ''; }
+  } catch (err) { flash($('#msgApertura'), err.message, true); e.target.pin.value = e.target.clave_admin.value = ''; }
 };
 async function verificarApertura() {
   if (local.get('aperturaOmitida') === hoy()) return;
@@ -1170,12 +1178,13 @@ const dlgContar = $('#dlgContar');
 function abrirContar(fecha, esperado, contado = null, esperadoT = 0, contadoT = null) {
   const [y, m, d] = fecha.split('-').map(Number);
   Object.assign(dlgContar.dataset, { fecha, esperado, esperadot: esperadoT });
+  $('#contarTitulo').textContent = contado == null ? 'Cerrar caja' : 'Corregir cierre (administrador)';
   $('#contarEsperadoT').textContent = money(esperadoT);
   $('#formContar').contado_transf.value = contadoT ?? '';
   $('#contarFecha').textContent = new Date(y, m - 1, d).toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
   $('#contarEsperado').textContent = money(esperado);
   $('#formContar').contado.value = contado ?? '';
-  pedirPinEn('#contarPinWrap');
+  pedirClaveEn('#contarPinWrap', '#contarAdminWrap', contado != null);
   difContar(); flash($('#msgContar'), '');
   dlgContar.showModal();
 }
@@ -1194,7 +1203,7 @@ $('#contarCancelar').onclick = () => dlgContar.close();
 $('#formContar').onsubmit = async e => {
   e.preventDefault();
   try {
-    const r = await api('POST', '/api/cierre', { fecha: dlgContar.dataset.fecha, contado: e.target.contado.value, contado_transf: e.target.contado_transf.value, pin: e.target.pin.value });
+    const r = await api('POST', '/api/cierre', { fecha: dlgContar.dataset.fecha, contado: e.target.contado.value, contado_transf: e.target.contado_transf.value, pin: e.target.pin.value, clave_admin: e.target.clave_admin.value });
     if (dlgContar.dataset.fecha === hoy()) local.set('avisoCierre', hoy());
     dlgContar.close();
     const a = ` a las ${horaDe(new Date().toISOString())}`;
@@ -1202,7 +1211,7 @@ $('#formContar').onsubmit = async e => {
     toast(`Caja cerrada${a}. ${dif(r.diferencia, 'Efectivo')}${r.diferencia_transf == null ? '' : `; ${dif(r.diferencia_transf, 'transferencias')}`}.`,
       r.diferencia < 0 || r.diferencia_transf < 0);
     if ($('#informes').classList.contains('on')) verInforme().catch(avisar);
-  } catch (err) { flash($('#msgContar'), err.message, true); e.target.pin.value = ''; }
+  } catch (err) { flash($('#msgContar'), err.message, true); e.target.pin.value = e.target.clave_admin.value = ''; }
 };
 
 // ---------- usuarios: quién atiende ----------
@@ -1326,8 +1335,8 @@ async function verInforme() {
   $('#iCaja').innerHTML = (periodo === 'dia'
     ? stat('Efectivo en caja', esperado,
         d.apertura == null ? `sin apertura cargada · ${movEfectivo}` : `apertura ${money(d.apertura)} + ${movEfectivo}`,
-        (textoCierre || '') + `<button class="link noprint" data-apertura="${r.desde}" data-monto="${d.apertura ?? ''}" data-transf="${d.apertura_transf ?? ''}">${d.apertura == null ? 'Cargar apertura' : 'Corregir apertura'}</button>
-        <button class="link noprint" data-contar="${r.desde}" data-esperado="${esperado}" data-contado="${c?.contado ?? ''}" data-esperadot="${esperadoT}" data-contadot="${c?.contado_transf ?? ''}">${c ? 'Corregir conteo' : 'Contar y cerrar caja'}</button>`)
+        (textoCierre || '') + `<button class="link noprint" data-apertura="${r.desde}" data-monto="${d.apertura ?? ''}" data-transf="${d.apertura_transf ?? ''}">${d.apertura == null ? 'Cargar apertura' : 'Corregir apertura (administrador)'}</button>
+        <button class="link noprint" data-contar="${r.desde}" data-esperado="${esperado}" data-contado="${c?.contado ?? ''}" data-esperadot="${esperadoT}" data-contadot="${c?.contado_transf ?? ''}">${c ? 'Corregir cierre (administrador)' : 'Contar y cerrar caja'}</button>`)
     : stat('Efectivo (entró − salió)', cobrado('efectivo') - pagado('efectivo'), movEfectivo))
     + (periodo === 'dia'
       ? stat('Transferencias', esperadoT, d.apertura_transf == null ? movTransf : `apertura ${money(d.apertura_transf)} + ${movTransf}`, textoCierreT || '')

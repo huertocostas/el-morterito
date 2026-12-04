@@ -137,6 +137,8 @@ const fechaOk = s => {
 // ---------- login ----------
 // Sin APP_PASSWORD (uso local en la PC del negocio) no se pide contraseña.
 const PASSWORD = process.env.APP_PASSWORD || '';
+// contraseña del administrador (no la tienen los dueños): solo con ella se corrigen aperturas y cierres ya cargados
+const ADMIN = process.env.ADMIN_PASSWORD || '';
 const SECRETO = process.env.SESSION_SECRET || PASSWORD || 'morterito-local';
 const hash = s => createHash('sha256').update(String(s)).digest();
 // compara firmas sin filtrar información por el tiempo que tarda
@@ -235,6 +237,21 @@ async function confirmarConPin(b, req) {
   await intentoOk(clave);
   return u.id;
 }
+// cargar la caja del día se confirma con PIN; corregir lo ya cargado, solo con la contraseña de administrador
+async function quienCarga(b, req, yaCargada) {
+  if (!yaCargada || !PASSWORD) return { uid: await confirmarConPin(b, req), admin: false }; // sin contraseña (uso local): como antes
+  check(ADMIN, 'Ya está cargada: solo el administrador puede corregirla');
+  check(typeof b.clave_admin === 'string' && b.clave_admin, 'Ya está cargada: para corregirla hace falta la contraseña de administrador');
+  const clave = await frenarSiAbusa(req, 'admin');
+  if (!timingSafeEqual(hash(b.clave_admin), hash(ADMIN))) { await anotarFallo(clave); throw new BadRequest('La contraseña de administrador no es correcta'); }
+  await intentoOk(clave);
+  return { uid: null, admin: true };
+}
+// la primera carga es un INSERT común: si otro dispositivo la cargó en ese mismo momento, no se pisa
+const yaLaCargaron = e => {
+  if (/UNIQUE|PRIMARY KEY|CONSTRAINT/i.test(`${e.message} ${e.code ?? ''}`)) throw new BadRequest('Recién la cargaron desde otro dispositivo: para corregirla pedile al administrador');
+  throw e;
+};
 // para lo que no está obligado a tener usuario (administrar usuarios): quién estaba atendiendo, si había alguien
 const quienSiHay = req => quien(req).catch(e => { if (e instanceof SinUsuario) return null; throw e; });
 
@@ -559,18 +576,18 @@ const routes = {
     check(fechaOk(b.fecha), 'Fecha inválida');
     check(b.monto !== '' && b.monto != null, 'Poné con cuánto efectivo empezás (puede ser 0)');
     const monto = num(b.monto, 'Monto'), transf = opcional(b.transferencia, 'Transferencias');
-    const uid = await confirmarConPin(b, req);
     // corregir pisa el valor: el anterior queda en el historial (cuánto era y quién lo había cargado)
     const antes = await one(`SELECT a.monto, a.transferencia, u.nombre AS usuario FROM aperturas a LEFT JOIN usuarios u ON u.id = a.usuario_id WHERE a.fecha = ?`, [b.fecha]);
+    const { uid, admin } = await quienCarga(b, req, !!antes);
     await db.batch([
       ...(antes && (antes.monto !== monto || antes.transferencia !== transf) ? [registroBorrado(b.fecha, uid,
         `Apertura de caja: efectivo ${plata(antes.monto)} → ${plata(monto)}`
         + (antes.transferencia !== transf ? `, transferencias ${plataO(antes.transferencia)} → ${plataO(transf)}` : '')
-        + (antes.usuario ? ` (la había cargado ${antes.usuario})` : ''), 'Corrección')] : []),
-      { sql: `INSERT INTO aperturas (fecha, monto, transferencia, usuario_id, creado) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(fecha) DO UPDATE SET monto = excluded.monto, transferencia = excluded.transferencia, usuario_id = excluded.usuario_id, creado = excluded.creado`,
+        + (antes.usuario ? ` (la había cargado ${antes.usuario})` : '') + (admin ? ' [administrador]' : ''), 'Corrección')] : []),
+      { sql: `INSERT INTO aperturas (fecha, monto, transferencia, usuario_id, creado) VALUES (?, ?, ?, ?, ?)` + (!antes ? '' : `
+        ON CONFLICT(fecha) DO UPDATE SET monto = excluded.monto, transferencia = excluded.transferencia, usuario_id = excluded.usuario_id, creado = excluded.creado`),
       args: [b.fecha, monto, transf, uid, ahora()] },
-    ], 'write');
+    ], 'write').catch(yaLaCargaron);
     return { ok: true };
   },
 
@@ -579,19 +596,19 @@ const routes = {
     check(fechaOk(b.fecha), 'Fecha inválida');
     check(b.contado !== '' && b.contado != null, 'Poné cuánto efectivo contaste');
     const contado = num(b.contado, 'Efectivo contado'), contadoT = opcional(b.contado_transf, 'Transferencias');
-    const uid = await confirmarConPin(b, req);
-    const esperado = await esperadoDe(b.fecha, 'efectivo'), esperadoT = await esperadoDe(b.fecha, 'transferencia');
     const antes = await one(`SELECT c.contado, c.esperado, c.contado_transf, u.nombre AS usuario FROM cierres c LEFT JOIN usuarios u ON u.id = c.usuario_id WHERE c.fecha = ?`, [b.fecha]);
+    const { uid, admin } = await quienCarga(b, req, !!antes);
+    const esperado = await esperadoDe(b.fecha, 'efectivo'), esperadoT = await esperadoDe(b.fecha, 'transferencia');
     await db.batch([
       // volver a cerrar pisa el cierre anterior: lo que se había contado queda en el historial
       ...(antes ? [registroBorrado(b.fecha, uid, `Cierre de caja: contado ${plata(antes.contado)} → ${plata(contado)}`
         + (antes.contado_transf !== contadoT ? `, transferencias ${plataO(antes.contado_transf)} → ${plataO(contadoT)}` : '')
-        + ` (tenía que haber ${plata(antes.esperado)} en efectivo${antes.usuario ? `; lo había cerrado ${antes.usuario}` : ''})`, 'Corrección')] : []),
-      { sql: `INSERT INTO cierres (fecha, contado, esperado, contado_transf, esperado_transf, usuario_id, creado) VALUES (?, ?, ?, ?, ?, ?, ?)
+        + ` (tenía que haber ${plata(antes.esperado)} en efectivo${antes.usuario ? `; lo había cerrado ${antes.usuario}` : ''})` + (admin ? ' [administrador]' : ''), 'Corrección')] : []),
+      { sql: `INSERT INTO cierres (fecha, contado, esperado, contado_transf, esperado_transf, usuario_id, creado) VALUES (?, ?, ?, ?, ?, ?, ?)` + (!antes ? '' : `
         ON CONFLICT(fecha) DO UPDATE SET contado = excluded.contado, esperado = excluded.esperado, contado_transf = excluded.contado_transf,
-          esperado_transf = excluded.esperado_transf, usuario_id = excluded.usuario_id, creado = excluded.creado`,
+          esperado_transf = excluded.esperado_transf, usuario_id = excluded.usuario_id, creado = excluded.creado`),
       args: [b.fecha, contado, esperado, contadoT, esperadoT, uid, ahora()] },
-    ], 'write');
+    ], 'write').catch(yaLaCargaron);
     return { contado, esperado, diferencia: redondo(contado - esperado),
       ...(contadoT == null ? {} : { contado_transf: contadoT, esperado_transf: esperadoT, diferencia_transf: redondo(contadoT - esperadoT) }) };
   },
