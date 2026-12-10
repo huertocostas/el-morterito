@@ -21,7 +21,6 @@ Variables de entorno del proyecto en Vercel:
 | `TURSO_DATABASE_URL` | URL de la base en Turso (`libsql://...`) |
 | `TURSO_AUTH_TOKEN` | Token de acceso de esa base |
 | `APP_PASSWORD` | Contraseña para entrar a la app: 12 caracteres o más, que no se use en otro lado (es la única puerta de entrada) |
-| `ADMIN_PASSWORD` | Contraseña del administrador (distinta, que no tengan los dueños): la única forma de corregir una apertura o un cierre de caja ya cargados. Sin ella, nadie puede corregirlos |
 
 Las tablas y columnas nuevas se crean solas en el primer uso. Si se pierde un celular: en la app, Usuarios → "Cerrar la sesión en todos los dispositivos". Si además la contraseña se filtró, cambiar `APP_PASSWORD` (también cierra todas las sesiones). Correcciones de caja, cambios de productos y de usuarios quedan en el Historial con quién los hizo. Cada push a `main` se publica solo.
 

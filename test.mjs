@@ -24,7 +24,7 @@ vieja.close();
 const traba = createClient({ url: pathToFileURL(DB).href });
 const trabaTx = await traba.transaction('write');
 const srv = spawn(process.execPath, [join(import.meta.dirname, 'server.mjs')],
-  { env: { ...process.env, MORTERITO_DB: DB, PORT, APP_PASSWORD: 'clave-test', ADMIN_PASSWORD: 'admin-test', TURSO_DATABASE_URL: '' } });
+  { env: { ...process.env, MORTERITO_DB: DB, PORT, APP_PASSWORD: 'clave-test', TURSO_DATABASE_URL: '' } });
 srv.stderr.pipe(process.stderr);
 await new Promise(r => srv.stdout.once('data', r));
 // cookies como un navegador: sesion y usuario por separado; Max-Age=0 las borra
@@ -138,11 +138,7 @@ try {
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '' })).status, 400);
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: -5 })).status, 400);
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: 1000 })).status, 200);
-  // corregir lo ya cargado: solo con la contraseña de administrador (la del negocio no sirve)
-  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '2000' })).status, 400);
-  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '2000', clave_admin: 'clave-test' })).status, 400);
-  assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data.monto, 1000); // no se pisó
-  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '2000', clave_admin: 'admin-test' })).status, 200); // corrección
+  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-03', monto: '2000' })).status, 200); // corrección
   assert.deepEqual((await api('GET', '/api/apertura?fecha=2026-11-03')).data, { monto: 2000, transferencia: null });
   assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-04', monto: 0 })).status, 200);
   assert.equal((await api('GET', '/api/informe?desde=2026-11-03&hasta=2026-11-03')).data.apertura, 2000);
@@ -216,7 +212,7 @@ try {
   assert.deepEqual(cierre.data, { contado: 2200, esperado: 2250, diferencia: -50 });
   assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-03', contado: '' })).status, 400);
   assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-03', contado: -1 })).status, 400);
-  assert.deepEqual((await api('POST', '/api/cierre', { fecha: '2026-11-03', contado: 2250, clave_admin: 'admin-test' })).data.diferencia, 0); // se corrige
+  assert.deepEqual((await api('POST', '/api/cierre', { fecha: '2026-11-03', contado: 2250 })).data.diferencia, 0); // se corrige
   const infCierre = (await api('GET', '/api/informe?desde=2026-11-03&hasta=2026-11-03')).data.cierre;
   assert.deepEqual([infCierre.contado, infCierre.esperado], [2250, 2250]);
   assert.equal((await api('GET', '/api/informe?desde=2026-11-02&hasta=2026-11-08')).data.cierre, null); // semana: no aplica
@@ -241,7 +237,7 @@ try {
   const iT = (await api('GET', '/api/informe?desde=2026-11-23&hasta=2026-11-23')).data;
   assert.deepEqual([iT.apertura_transf, iT.cierre.contado_transf, iT.cierre.esperado_transf], [500, 650, 700]);
   // sin transferencias el cierre sigue igual que antes
-  assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-23', contado: 0, clave_admin: 'admin-test' })).data.diferencia_transf, undefined);
+  assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-23', contado: 0 })).data.diferencia_transf, undefined);
   assert.ok((await api('GET', '/api/caja?desde=2026-11-23&hasta=2026-11-23')).data.borrados.some(b => b.detalle.includes(`transferencias ${plata(650)} → sin cargar`)));
 
   // granel por kg: minorista fracciona desde 100 g al precio por kg; mayorista desde 1 kg
@@ -349,16 +345,12 @@ try {
   jar.set('usuario', jarU); cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
 
   // lo que se pisa queda en el historial: corrección de apertura y de cierre, con el valor anterior y quién lo había hecho
-  // con PIN los dueños ya no pueden pisar lo cargado; el administrador sí (sin PIN)
-  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-08', monto: 25, pin: '4321' })).status, 400);
-  assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-08', contado: 40, pin: '4321' })).status, 400);
-  assert.equal((await api('POST', '/api/apertura', { fecha: '2026-11-08', monto: 25, clave_admin: 'admin-test' })).status, 200);
-  assert.equal((await api('POST', '/api/cierre', { fecha: '2026-11-08', contado: 40, clave_admin: 'admin-test' })).status, 200);
+  await api('POST', '/api/apertura', { fecha: '2026-11-08', monto: 25, pin: '4321' });
+  await api('POST', '/api/cierre', { fecha: '2026-11-08', contado: 40, pin: '4321' });
   const corr = (await api('GET', '/api/caja?desde=2026-11-08&hasta=2026-11-08')).data.borrados.filter(b => b.accion === 'Corrección');
   assert.equal(corr.length, 2, JSON.stringify(corr));
   assert.ok(corr.some(b => b.detalle.startsWith(`Apertura de caja: efectivo ${plata(10)} → ${plata(25)} (la había cargado Ana)`)), JSON.stringify(corr));
-  assert.ok(corr.some(b => b.detalle.startsWith(`Cierre de caja: contado ${plata(10)} → ${plata(40)}`)));
-  assert.ok(corr.every(b => b.usuario === null && b.detalle.endsWith('[administrador]')), JSON.stringify(corr));
+  assert.ok(corr.some(b => b.detalle.startsWith(`Cierre de caja: contado ${plata(10)} → ${plata(40)}`)) && corr.every(b => b.usuario === 'Ana'));
   // cambios de producto (precio, costo, unidad) quedan anotados; sin PIN no se pueden hacer
   const yerbaP = (await api('GET', '/api/productos')).data.find(p => p.id === yerba);
   assert.equal((await api('POST', '/api/productos', { ...yerbaP, precio_minorista: yerbaP.precio_minorista + 1 })).status, 200);
